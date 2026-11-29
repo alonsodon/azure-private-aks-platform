@@ -25,3 +25,7 @@ output "aks_name" {
 output "demo_client_id" {
   value = module.demo_identity.client_id
 }
+
+output "eso_client_id" {
+  value = module.eso_identity.client_id # goes into the ESO ServiceAccount annotation at install time, never into Git
+}
