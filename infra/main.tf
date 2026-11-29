@@ -96,3 +96,20 @@ module "demo_identity" {
     app_blob   = { scope = module.storage.id, role = "Storage Blob Data Contributor" }
   }
 }
+
+# External Secrets Operator: second caller of the same module (reuse, no new module code)
+module "eso_identity" {
+  source = "../modules/workload-identity"
+
+  name                 = "${local.name_prefix}-eso"
+  resource_group_name  = data.azurerm_resource_group.this.name
+  location             = var.location
+  oidc_issuer_url      = module.aks.oidc_issuer_url
+  namespace            = "external-secrets" # namespace the ESO Helm chart will run in
+  service_account_name = "external-secrets" # ServiceAccount the chart creates by default
+  tags                 = local.tags
+
+  role_assignments = {
+    kv_secrets = { scope = module.key_vault.id, role = "Key Vault Secrets User" } # read-only on secret values
+  }
+}
