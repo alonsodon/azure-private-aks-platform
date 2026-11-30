@@ -1,0 +1,21 @@
+# Argo CD: keep namespace production equal to Git (main, overlay production)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: nginx-production
+  namespace: argocd                      # Applications live where Argo CD runs
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/alonsodon/azure-private-aks-platform.git   # public repo: no credentials needed
+    targetRevision: main                 # same branch for every stage...
+    path: k8s/apps/nginx/overlays/production   # ...the stage is a folder
+  destination:
+    server: https://kubernetes.default.svc   # "this cluster" (Argo could also manage other clusters)
+    namespace: production
+  syncPolicy:
+    automated:
+      prune: true                        # delete objects removed from Git
+      selfHeal: true                     # revert manual changes in the cluster back to Git
+    syncOptions:
+      - CreateNamespace=true             # create the namespace if it does not exist (production)
