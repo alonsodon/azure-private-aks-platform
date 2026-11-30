@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  labels: { app.kubernetes.io/name: nginx }
+spec:
+  # no "replicas" on purpose: staging gets the default (1), production's HPA owns the count,
+  # and Argo CD will not fight the HPA over a field Git does not declare
+  selector:
+    matchLabels: { app.kubernetes.io/name: nginx }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: nginx }
+    spec:
+      securityContext:
+        runAsNonRoot: true                      # refuse to start as root
+        seccompProfile: { type: RuntimeDefault } # default syscall filter
+      containers:
+        - name: nginx
+          image: nginx                          # placeholder: each overlay sets the real image and tag
+          ports:
+            - { name: http, containerPort: 8080 } # unprivileged image listens on 8080, not 80
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }  # what the scheduler reserves (and what the HPA measures against)
+            limits: { memory: 64Mi }              # memory cap; no CPU limit to avoid throttling
+          readinessProbe:                       # "may I get traffic?" - pod leaves the Service while failing
+            httpGet: { path: /, port: http }
+            periodSeconds: 5
+          livenessProbe:                        # "am I stuck?" - kubelet restarts the container while failing
+            httpGet: { path: /, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true        # nothing can be written into the image at runtime...
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }    # ...except /tmp, where nginx keeps pid and cache files
+      volumes:
+        - { name: tmp, emptyDir: {} }
+      topologySpreadConstraints:                # spread replicas over nodes; with 1 node, still schedule
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: nginx }

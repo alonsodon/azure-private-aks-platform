@@ -1,0 +1,9 @@
+# Voluntary disruptions (node drain, AKS upgrade surge) may never take the last pod away
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: nginx
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: nginx }

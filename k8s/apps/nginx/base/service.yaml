@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx
+spec:
+  type: ClusterIP                               # internal only; exposure would go through an Ingress controller
+  selector: { app.kubernetes.io/name: nginx }   # sends traffic to READY pods with this label
+  ports:
+    - { name: http, port: 80, targetPort: http }
