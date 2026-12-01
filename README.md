@@ -1,6 +1,6 @@
 # Azure Private AKS Platform
 
-Eine kleine, produktionsnahe Azure-Umgebung, vollständig mit **OpenTofu** bereitgestellt: AKS, Key Vault und Storage Account, die **ausschließlich über private IPs** miteinander sprechen – mit verschlüsseltem Remote State ohne Access Keys und einer Pipeline (GitHub Actions) ohne gespeicherte Cloud-Credentials, mit Freigabe zwischen Plan und Apply.
+Eine kleine, produktionsnahe Azure-Umgebung, vollständig mit **OpenTofu** bereitgestellt: AKS, Key Vault und Storage Account, die **ausschließlich über private IPs** miteinander sprechen – mit verschlüsseltem Remote State ohne Access Keys und einer Pipeline (GitHub Actions) ohne gespeicherte Cloud-Credentials, mit Freigabe zwischen Plan und Apply. Auf dem Cluster laufen Workloads per **GitOps** (Argo CD, Kustomize) und Secrets werden mit dem **External Secrets Operator** aus dem Key Vault synchronisiert.
 
 **Designannahmen**, wie man sie in Unternehmensumgebungen häufig antrifft:
 
@@ -15,6 +15,7 @@ Eine kleine, produktionsnahe Azure-Umgebung, vollständig mit **OpenTofu** berei
 | Pipeline   | GitHub Actions, Anmeldung per OIDC (Workload Identity Federation), Freigabe vor `apply`   |
 | State      | Azure Storage ohne Access Keys, **State und gespeicherte Pläne verschlüsselt** (OpenTofu) |
 | Region     | Variable `location` (getestet in `westeurope` und `swedencentral`)                        |
+| Workloads  | Argo CD (eine Application pro Stage), Kustomize, External Secrets Operator                |
 
 ---
 
@@ -26,11 +27,12 @@ Eine kleine, produktionsnahe Azure-Umgebung, vollständig mit **OpenTofu** berei
 4. [Ausführung](#4-ausführung)
 5. [Pipeline](#5-pipeline)
 6. [Private Kommunikation prüfen (Demo)](#6-private-kommunikation-prüfen-demo)
-7. [Sicherheit und Best Practices](#7-sicherheit-und-best-practices)
-8. [Private Networking und delegierte Subnetze](#8-private-networking-und-delegierte-subnetze)
-9. [Umgebungen, Kosten, Abbau](#9-umgebungen-kosten-abbau)
-10. [Entscheidungen im Überblick](#10-entscheidungen-im-überblick)
-11. [Grenzen und nächste Schritte](#11-grenzen-und-nächste-schritte)
+7. [Workloads per GitOps und Secret-Synchronisation](#7-workloads-per-gitops-und-secret-synchronisation)
+8. [Sicherheit und Best Practices](#8-sicherheit-und-best-practices)
+9. [Private Networking und delegierte Subnetze](#9-private-networking-und-delegierte-subnetze)
+10. [Umgebungen, Kosten, Abbau](#10-umgebungen-kosten-abbau)
+11. [Entscheidungen im Überblick](#11-entscheidungen-im-überblick)
+12. [Grenzen und nächste Schritte](#12-grenzen-und-nächste-schritte)
 
 ---
 
@@ -112,7 +114,11 @@ Die Pfeile zeigen den Datenweg zur Laufzeit; wie Bootstrap und Pipeline die Umge
 │   └── environments/
 │       ├── dev.tfvars   · dev.backend.hcl
 │       └── prod.tfvars  · prod.backend.hcl
-├── k8s/demo/demo.yaml            # Namespace, annotierter ServiceAccount, Test-Pod
+├── k8s/
+│   ├── demo/demo.yaml            # Namespace, annotierter ServiceAccount, Test-Pod
+│   ├── apps/nginx/               # Kustomize: base/ + overlays/staging, overlays/production
+│   ├── argocd/                   # Argo CD Applications, eine pro Stage
+│   └── external-secrets/         # ClusterSecretStore (Key Vault) + ExternalSecret (staging)
 └── .github/
     ├── actions/tofu-init/        # gemeinsame Schritte: Maskierung, OpenTofu, OIDC-Login, init, Key-Vault-Firewall
     └── workflows/
@@ -145,7 +151,7 @@ Die Aufteilung folgt zwei verschiedenen Fragen.
 | ------------------ | ------------------------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------- |
 | `bootstrap/`       | State-Speicher, Pipeline-Identität, Rollen, Budget      | fast nie      | einer Person mit Owner-Rechten (vergibt Rollen), lokal                                          |
 | `infra/`           | Netzwerk, Key Vault, Storage, AKS, Workload-Identitäten | regelmäßig    | der Pipeline-Identität mit bewusst eingeschränkten Rechten (oder lokal mit den Deployer-Rollen) |
-| Workloads (`k8s/`) | Anwendungen                                             | täglich       | **nicht im OpenTofu-State** (Demo per `kubectl`, später GitOps)                                 |
+| Workloads (`k8s/`) | Anwendungen                                             | täglich       | **nicht im OpenTofu-State** – GitOps mit Argo CD                                                |
 
 Der State-Speicher kann nicht in sich selbst liegen; außerdem kann ein fehlerhafter `apply` in `infra/` so weder den State noch die Pipeline-Identität beschädigen.
 
@@ -156,7 +162,7 @@ Der State-Speicher kann nicht in sich selbst liegen; außerdem kann ein fehlerha
 | `network`              | VNet, Subnetze, NSG, Private DNS Zones + VNet Links | Die **Private DNS Zones gehören hierher**, weil alle Private Endpoints sie teilen – in einer Landing Zone lägen sie im Hub                                           |
 | `key-vault`, `storage` | je ein Dienst mit Firewall und Private Endpoint     | **Der Private Endpoint gehört zum Dienst**: „ein privat erreichbarer Key Vault“ ist eine Einheit. Ein generisches Private-Endpoint-Modul wäre nur ein dünner Wrapper |
 | `aks`                  | Control-Plane-Identität und Cluster                 | Die Identität braucht ihre Rechte am Subnetz, bevor der Cluster entsteht                                                                                             |
-| `workload-identity`    | Managed Identity, Federated Credential, Rollen      | **Wiederverwendung**: eine Identität pro Anwendung mit nur ihren Rollen – heute für den Demo-Pod, ebenso für jeden weiteren Workload                                 |
+| `workload-identity`    | Managed Identity, Federated Credential, Rollen      | **Wiederverwendung**: eine Identität pro Anwendung mit nur ihren Rollen – für den Demo-Pod und ein zweites Mal für den External Secrets Operator                     |
 
 Die Module haben kleine Schnittstellen (`variables.tf` = Eingaben, `outputs.tf` = Ergebnisse). `infra/main.tf` enthält keine Logik, nur die Verdrahtung: Ausgaben eines Moduls sind Eingaben eines anderen (z. B. `module.aks.oidc_issuer_url` → `module.demo_identity`), wodurch OpenTofu auch die Reihenfolge ableitet. Module konfigurieren keinen Provider – das macht nur das Root-Modul. In größeren Organisationen würden solche Module von Plattform- oder Security-Teams versioniert (Git-Tag) bereitgestellt und so Standards wie RBAC-Modus und Private Endpoint erzwungen.
 
@@ -229,13 +235,13 @@ Jeder Job meldet sich per OIDC an: Das Token von GitHub enthält das Subject (`s
 - **Anmeldung ohne Secrets:** GitHub stellt pro Job ein OIDC-Token aus; Entra ID tauscht es gegen ein Azure-Token, wenn eine Federated Credential der Pipeline-Identität passt (Issuer `https://token.actions.githubusercontent.com`, Subject, Audience `api://AzureADTokenExchange`). Provider und Backend nutzen dafür `ARM_USE_OIDC=true`.
 - **Subject-Format:** GitHub sendet die unveränderlichen IDs von Besitzer und Repository (`repo:<owner>@<owner_id>/<repo>@<repo_id>:…`). Ein später mit gleichem Namen neu angelegtes Repository kann die Identität dadurch nicht übernehmen. Der Wert steht in `github_oidc_subject_repo` (Bootstrap). Vier Federated Credentials: `pull_request`, `environment:dev-plan`, `environment:dev`, `environment:prod`.
 - **Plan und Apply getrennt, mit Freigabe:** `plan (dev)` läuft im Environment `dev-plan` (nur Branch `main`, ohne Freigabe) und legt den Plan als Artefakt ab (1 Tag Aufbewahrung). `apply (dev)` läuft im Environment `dev`, wartet auf einen Reviewer und wendet **genau diesen Plan** an. Hat sich der State zwischendurch geändert, lehnt OpenTofu den Plan ab („stale plan“).
-- **Verschlüsselter Plan:** Ein gespeicherter Plan enthält sensible Werte im Klartext (z. B. die Kubeconfig des Clusters). Er wird deshalb mit der nativen Verschlüsselung von OpenTofu geschrieben (siehe [Abschnitt 7](#7-sicherheit-und-best-practices)) und kann so als Artefakt zwischen den Jobs reisen.
+- **Verschlüsselter Plan:** Ein gespeicherter Plan enthält sensible Werte im Klartext (z. B. die Kubeconfig des Clusters). Er wird deshalb mit der nativen Verschlüsselung von OpenTofu geschrieben (siehe [Abschnitt 8](#8-sicherheit-und-best-practices)) und kann so als Artefakt zwischen den Jobs reisen.
 - **Rechte der Pipeline (Least Privilege):** Contributor auf der Resource Group; **Role Based Access Control Administrator mit Condition** – sie darf nur drei Rollen vergeben (Key Vault Secrets User, Network Contributor, Storage Blob Data Contributor), sich also z. B. nicht selbst zum Owner machen; Key Vault Secrets Officer auf der Resource Group; Storage Blob Data Contributor nur auf dem State-Speicher.
 - **Key-Vault-Firewall:** Der Runner hat bei jedem Lauf eine andere öffentliche IP. Die Action `tofu-init` trägt diese IP in die Firewall ein, sofern der Key Vault schon existiert (und setzt sie als `TF_VAR_runner_ip_cidrs`, damit kein Drift entsteht) und entfernt sie am Ende des Jobs wieder (`if: always()`). Der Apply-Job übergibt diese Variable bewusst **nicht** (`env -u TF_VAR_runner_ip_cidrs`): Der gespeicherte Plan bringt seinen eigenen Wert mit, ein abweichender würde abgelehnt. Am Ende entfernt er die IPs beider Runner.
-- **Maskierung:** GitHub maskiert Secrets nur im exakten Wortlaut. `tofu-init` maskiert deshalb jede Admin-IP einzeln (`::add-mask::`), damit sie in Plänen nicht im öffentlichen Log erscheint.
+- **Maskierung:** GitHub maskiert Secrets nur im exakten Wortlaut. `tofu-init` maskiert deshalb jede Admin-IP einzeln (`::add-mask::`), damit sie in Plänen nicht im öffentlichen Log erscheint. Nach einem Wechsel der Admin-IP zeigt der Plan die **alte** IP unmaskiert (sie steht in keinem Secret mehr) – den Lauf danach löschen.
 - **Keine Parallelläufe:** `concurrency`-Gruppen in den Workflows plus State-Lock mit `-lock-timeout=5m`.
 
-**Bekannte Einschränkung – erstes Deployment:** Der Plan wird auf einem anderen Runner berechnet als angewendet. Entsteht der Key Vault neu, übernimmt er die Firewall-Liste aus dem Plan (mit der IP des Plan-Runners), und das Schreiben des Secrets vom Apply-Runner scheitert mit `403 ForbiddenByFirewall`. Ein zweiter Lauf schließt das Deployment ab, weil der Key Vault dann existiert und jeder Runner seine IP vorher selbst freigibt. Im Normalbetrieb tritt das nicht auf. Die saubere Lösung ist ein Self-hosted Runner im VNet ([Abschnitt 11](#11-grenzen-und-nächste-schritte)).
+**Bekannte Einschränkung – erstes Deployment:** Der Plan wird auf einem anderen Runner berechnet als angewendet. Entsteht der Key Vault neu, übernimmt er die Firewall-Liste aus dem Plan (mit der IP des Plan-Runners), und das Schreiben des Secrets vom Apply-Runner scheitert mit `403 ForbiddenByFirewall`. Ein zweiter Lauf schließt das Deployment ab, weil der Key Vault dann existiert und jeder Runner seine IP vorher selbst freigibt. Im Normalbetrieb tritt das nicht auf. Die saubere Lösung ist ein Self-hosted Runner im VNet ([Abschnitt 12](#12-grenzen-und-nächste-schritte)).
 
 **Einrichtung (einmalig)**
 
@@ -293,7 +299,69 @@ Der Pod meldet sich ohne Passwort an: Der Webhook von Workload Identity legt ein
 
 ---
 
-## 7. Sicherheit und Best Practices
+## 7. Workloads per GitOps und Secret-Synchronisation
+
+**Grundsatz:** Infrastruktur und Workloads sind getrennt – anderer Lebenszyklus, anderer State. OpenTofu baut Cluster, Key Vault und Identitäten; was auf dem Cluster läuft, kommt aus Git.
+
+```mermaid
+flowchart LR
+  git[("<b>Git · main</b><br/>k8s/apps/nginx/overlays/*")]:::git -- "Pull, alle ~3 min" --> argo["<b>Argo CD</b><br/>eine Application pro Stage<br/>prune · selfHeal"]:::k8s
+  argo --> stg["<b>ns staging</b><br/>nginx · 1 Pod"]:::k8s
+  argo --> prd["<b>ns production</b><br/>nginx · ≥ 2 Pods · PDB · HPA"]:::k8s
+  kv[("<b>Key Vault</b>")]:::az -- "Workload Identity<br/>Private Endpoint" --> eso["<b>External Secrets Operator</b><br/>ClusterSecretStore"]:::k8s
+  eso -- "ExternalSecret" --> sec["<b>Kubernetes-Secret</b><br/>mysql-connection"]:::k8s
+
+  classDef git fill:#dce8f8,stroke:#1d5fae,stroke-width:1.5px,color:#17212e
+  classDef k8s fill:#efe9fb,stroke:#6a46b8,stroke-width:1.5px,color:#17212e
+  classDef az fill:#e3edf9,stroke:#1d5fae,stroke-width:1.5px,color:#17212e
+```
+
+**Webserver (nginx) mit Kustomize:** eine `base/` mit allem, was jede Stage teilt, und je ein Overlay, das nur Unterschiede enthält (Namespace, Image-Tag, in Production zusätzlich PodDisruptionBudget und HorizontalPodAutoscaler). Was „production-tauglich“ hier konkret heißt:
+
+- Image `nginxinc/nginx-unprivileged` mit festem Tag; `runAsNonRoot`, `readOnlyRootFilesystem` (schreibbar nur `/tmp`), keine Capabilities, keine Privilege Escalation
+- Requests/Limits, `readinessProbe` (Traffic) und `livenessProbe` (Neustart)
+- Production: mindestens 2 Pods über den HPA (2–4 bei 70 % CPU), PDB `minAvailable: 1`, `topologySpreadConstraints`
+- **Kein `replicas` im Manifest**, damit Argo CD und HPA nicht gegeneinander arbeiten
+- `NetworkPolicy` (von Cilium durchgesetzt): nur Pods im selben Namespace und ein späterer Ingress-Controller; geprüft – ein Aufruf aus `production` nach `staging` läuft ins Timeout
+- Service vom Typ `ClusterIP`; Freigabe nach außen wäre ein Ingress mit TLS (siehe [Abschnitt 12](#12-grenzen-und-nächste-schritte))
+
+**Auslieferung mit Argo CD (Pull statt Push):** je Stage eine `Application` auf denselben Branch `main`, aber auf einen anderen Ordner – **Stages sind Ordner, keine Branches**. `prune` entfernt, was aus Git verschwindet; `selfHeal` macht manuelle Änderungen rückgängig. Die Pipeline braucht dafür keinen Zugriff auf die Kubernetes-API.
+
+- **Promotion** ist ein Pull Request, der im Production-Overlay genau den Image-Tag setzt, der in Staging getestet wurde – eine Zeile Diff. Getestet: `1.27` → `1.28` als Rolling Update ohne Unterbrechung (Readiness-Probes, `maxUnavailable` 0 bei 2 Pods).
+- **Rollback** ist ein `git revert` des Promotion-Commits – ebenfalls nachvollziehbar in Git.
+- **Self-Heal** getestet: ein per `kubectl set image` geändertes Image setzt Argo CD innerhalb von Sekunden auf den Stand von Git zurück.
+
+**Secrets mit dem External Secrets Operator (ESO):** ESO erhält eine eigene Workload-Identität – das Modul `workload-identity` wird dafür ein zweites Mal aufgerufen (`module "eso_identity"`), nur mit der Rolle _Key Vault Secrets User_. Der `ClusterSecretStore` beschreibt **wo** (Key-Vault-URL) und **wie** (Workload Identity über den ServiceAccount von ESO); ein `ExternalSecret` im Namespace der Anwendung beschreibt **welches** Secret – ohne Wert, deshalb unbedenklich in Git. ESO legt daraus ein normales Kubernetes-Secret an und aktualisiert es (`refreshInterval: 1h`). Der Weg zum Key Vault ist derselbe wie in der Demo: Private DNS → `10.0.4.x` → Private Endpoint.
+
+- Getestet: neue Version im Key Vault → Kubernetes-Secret aktualisiert; gelöschtes Secret → von ESO neu angelegt.
+- Laufende Pods übernehmen einen neuen Wert aus Umgebungsvariablen erst nach einem Neustart (z. B. mit Stakater Reloader) – als Volume gemountet aktualisiert er sich.
+- Abwägung: Die Kopie liegt in etcd (bei AKS im Ruhezustand verschlüsselt), und im Key-Vault-Audit erscheint nur die Identität von ESO. Für besonders sensible Secrets wären der Secrets Store CSI Driver oder Workload Identity direkt in der Anwendung die Wahl.
+
+**Einrichtung auf dem Cluster (einmalig nach dem Infrastruktur-Deployment)**
+
+ESO und Argo CD werden derzeit einmalig per Helm installiert („Henne-Ei“: Argo CD kann sich nicht selbst installieren, bevor es existiert); ihre Verwaltung über GitOps ist der nächste Schritt ([Abschnitt 12](#12-grenzen-und-nächste-schritte)).
+
+```bash
+ESO_ID=$(tofu -chdir=infra output -raw eso_client_id)
+TENANT=$(az account show --query tenantId -o tsv)
+KV=$(tofu -chdir=infra output -raw key_vault_name)
+
+helm install external-secrets external-secrets/external-secrets -n external-secrets --create-namespace --version 2.15.0 \
+  --set-string serviceAccount.annotations."azure\.workload\.identity/client-id"="$ESO_ID" \
+  --set-string serviceAccount.annotations."azure\.workload\.identity/tenant-id"="$TENANT" --wait
+sed "s/__KEY_VAULT_NAME__/$KV/" k8s/external-secrets/cluster-secret-store.yaml | kubectl apply -f -
+kubectl apply -f k8s/external-secrets/external-secret-staging.yaml
+
+helm install argocd argo/argo-cd -n argocd --create-namespace --version 10.20.2 \
+  --set dex.enabled=false --set notifications.enabled=false --set-string configs.params."server\.insecure"=true --wait
+kubectl apply -f k8s/argocd/                     # from here on, Argo CD deploys nginx from Git
+```
+
+Client-ID und Key-Vault-Name werden erst beim Anwenden eingesetzt; sie ändern sich mit jedem Deployment und stehen nicht im Repository.
+
+---
+
+## 8. Sicherheit und Best Practices
 
 **Remote State**
 
@@ -330,7 +398,7 @@ Der Pod meldet sich ohne Passwort an: Der Webhook von Workload Identity legt ein
 
 ---
 
-## 8. Private Networking und delegierte Subnetze
+## 9. Private Networking und delegierte Subnetze
 
 | Baustein          | Umsetzung                                                                                                              | Warum                                                                                                                              |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -347,7 +415,7 @@ Der Pod meldet sich ohne Passwort an: Der Webhook von Workload Identity legt ein
 
 ---
 
-## 9. Umgebungen, Kosten, Abbau
+## 10. Umgebungen, Kosten, Abbau
 
 **Umgebungen:** ein Root-Modul, Werte pro Umgebung in `environments/<env>.tfvars`, eigener State pro Umgebung. `prod.tfvars` zeigt die Unterschiede (2 Nodes, eigener Adressbereich `10.1.0.0/16`, 90 Tage Soft Delete, Purge Protection). Vorgesehen ist eine Subscription pro Umgebung mit eigenem Bootstrap; die Werte je Umgebung kämen dann als Environment-Secrets in GitHub, der Workflow bliebe gleich. Hier wird `prod` nur geplant.
 
@@ -379,7 +447,7 @@ Der Key Vault bleibt nach dem Löschen 7 Tage im Soft Delete und wird bewusst ni
 
 ---
 
-## 10. Entscheidungen im Überblick
+## 11. Entscheidungen im Überblick
 
 | Thema                       | Entscheidung                                                           | Verworfen, weil …                                                                                                                       |
 | --------------------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -394,11 +462,15 @@ Der Key Vault bleibt nach dem Löschen 7 Tage im Soft Delete und wird bewusst ni
 | AKS                         | Free Tier, 1 × `D2s_v5`, keine Zonen, Overlay + Cilium                 | Zonen: `D2s_v5` war in der Ziel-Subscription nicht in allen Zonen verfügbar; Ausweichgröße `D2as_v5` geprüft                            |
 | Pipeline-Rechte             | Contributor + RBAC Administrator mit Condition                         | Owner: könnte sich beliebige Rechte geben                                                                                               |
 | Pod-Identität               | Workload Identity                                                      | Kubelet-Identität: teilen sich alle Pods eines Nodes; Secret eines Service Principals im Cluster: „Secret Zero“-Problem                 |
+| Workload-Auslieferung       | GitOps mit Argo CD, eine Application pro Stage                         | `helm_release` aus OpenTofu: Pipeline bräuchte Cluster-Zugang, Drift erst beim nächsten Plan sichtbar, Workloads im Infrastruktur-State |
+| Konfiguration pro Stage     | Kustomize: Base + Overlays                                             | Helm: Templating lohnt sich für verteilte Pakete (so wird ESO installiert), nicht für eigene Manifeste                                  |
+| Stages                      | Ordner auf `main`                                                      | Branch pro Stage: Branches laufen auseinander, getestet und ausgerollt wäre nicht mehr dasselbe                                         |
+| Secret-Synchronisation      | External Secrets Operator mit Workload Identity                        | Secrets Store CSI Driver: richtig, wenn Secrets nicht in etcd liegen dürfen; Secrets in Git (auch verschlüsselt): Rotation umständlich  |
 | Repository                  | öffentlich, ohne IDs und IPs; Admin-IPs in Logs maskiert               | privat: als Portfolio nicht einsehbar                                                                                                   |
 
 ---
 
-## 11. Grenzen und nächste Schritte
+## 12. Grenzen und nächste Schritte
 
 - **Self-hosted Runner im VNet:** behebt die bekannte Einschränkung beim ersten Deployment ([Abschnitt 5](#5-pipeline)), weil der Runner über den Private Endpoint zugreift und keine IP-Freigaben mehr braucht. Dann können die öffentliche Seite des Key Vaults und des State-Speichers komplett geschlossen werden; zusammen mit einem **privaten AKS-Cluster** gäbe es keine öffentlichen Endpunkte mehr.
 - **Zwei Pipeline-Identitäten:** Der Plan läuft bereits in einem eigenen Environment (`dev-plan`); nächster Schritt ist eine eigene, nur lesende Identität dafür und für Pull Requests (Reader + State-Lock).
@@ -407,5 +479,7 @@ Der Key Vault bleibt nach dem Löschen 7 Tage im Soft Delete und wird bewusst ni
 - **Beobachtbarkeit:** Log Analytics mit Diagnoseeinstellungen des Key Vaults (`AuditEvent`: wer hat welches Secret gelesen), Container Insights, Managed Prometheus und Grafana, Alerts.
 - **Production-Härtung:** AKS Standard Tier (SLA), mehrere Nodes über Zonen, gepinnte Kubernetes-Version, ZRS/GRS für Storage, Purge Protection.
 - **Qualität und Kosten in der Pipeline:** `tflint`, `checkov`, Infracost-Kommentar im Pull Request, geplanter `plan` zur Drift-Erkennung, Actions auf aktuelle Major-Versionen.
-- **Workloads per GitOps** (Argo CD) und Secret-Synchronisation aus dem Key Vault (External Secrets Operator mit Workload Identity).
+- **GitOps vervollständigen:** ESO und Argo CD selbst über Argo CD verwalten (App of Apps); dafür Werte aus der Infrastruktur, die sich pro Deployment ändern (Client-ID, Key-Vault-Name), an GitOps übergeben statt per `sed`.
+- **Ingress mit TLS** (AKS Application Routing) statt nur `ClusterIP`; Reloader für Neustarts nach Secret-Rotation.
+- **Eigener Service statt nginx** (z. B. in Go): Image in Azure Container Registry über die Pipeline mit OIDC, einmal gebaut und per Pull Request durch die Stages promotet.
 - **Lebenszyklus-Regel** für alte State-Versionen im Blob Storage.
